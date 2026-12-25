@@ -7,7 +7,6 @@
  * add up to, recomputed whenever one changes. */
 static int sw_text = 1, sw_mixed, sw_page2, sw_hires;
 static int mode = GFX_TEXT;
-static int last_x, last_y;
 
 /* The ROM's byte for each HCOLOR: which of seven columns it lights, and
  * bit 7 for the palette. */
@@ -24,25 +23,26 @@ static const unsigned char hcolor_byte[8] = {
  *   0 black1 $00   1 green  $2A   2 violet $55   3 white1 $7F
  *   4 black2 $80   5 orange $AA   6 blue   $D5   7 white2 $FF
  */
-/* Does the colour byte at $E4 light column x? The ROM kept the pattern
- * and rotated it by one bit for every odd byte, because seven pixels to a
- * byte puts the parity of a column out of step with the parity of its bit
- * on every other byte: that is how 0x2A, bits 1, 3 and 5, lights the odd
- * columns of every byte in the row and not just the first. Reading $E4
- * rather than a private copy is what lets POKE 228,n pick a colour too. */
-static int hcolor_lights(int x)
+/* The hi-res cursor, where the ROM kept it: the address of the row's first
+ * byte, which byte of the row, which bit of the byte (with bit 7 always
+ * along for the ride), and the colour byte as it applies to that byte. All
+ * of hi-res -- HPLOT, HPLOT TO, DRAW, XDRAW -- moves this one cursor, so
+ * they carry on from each other the way they did, and machine code that
+ * reads or sets it sees what it would have seen. */
+#define ZP_GBAS   0x26
+#define ZP_HMASK  0x30
+#define ZP_HX     0xE0            /* and $E1: where HPLOT last said */
+#define ZP_HY     0xE2
+#define ZP_HNDX   0xE5
+
+/* Seven pixels to a byte puts the parity of a column out of step with the
+ * parity of its bit on every other byte, so a colour that is alternate dots
+ * has to be flipped from one byte to the next. The solid ones do not. */
+static void color_shift(void)
 {
-    unsigned char pattern = a2mem[ZP_HCOLOR];
-    int bit = x % 7;
-    if ((x / 7) & 1) {
-        bit = (bit + 1) % 7;
-        /* The rotated byte is what the ROM kept at $1C for this column. */
-        a2mem[ZP_HCOLOR1] = (unsigned char)((pattern & 0x80) |
-                            (((pattern & 0x7F) >> 1) | ((pattern & 1) << 6)));
-    } else {
-        a2mem[ZP_HCOLOR1] = pattern;
-    }
-    return (pattern >> bit) & 1;
+    unsigned char c = a2mem[ZP_HCOLOR1];
+    if ((unsigned char)((c << 1) - 0xC0) & 0x80)
+        a2mem[ZP_HCOLOR1] = (unsigned char)(c ^ 0x7F);
 }
 
 /* Apple's palette, near enough. 0..15 lo-res, 16..21 hi-res. */
@@ -85,7 +85,6 @@ void gfx_reset(void)
     a2mem[ZP_COLOR] = 0;
     a2mem[ZP_HCOLOR] = hcolor_byte[3];
     a2mem[ZP_HPAG] = HIRES_PAGE1 >> 8;
-    last_x = last_y = 0;
 }
 
 int gfx_mode(void) { return mode; }
@@ -145,18 +144,6 @@ int gfx_hscrn(int x, int y)
         return 0;
     a = gfx_hires_row(gfx_hpage(), y) + x / 7;
     return (a2mem[a] >> (x % 7)) & 1;
-}
-
-void gfx_hxor(int x, int y)
-{
-    a2addr a;
-    if (x < 0 || x >= 280 || y < 0 || y >= 192)
-        return;
-    a = gfx_hires_row(gfx_hpage(), y) + x / 7;
-    a2mem[a] ^= (unsigned char)(1 << (x % 7));
-    last_x = x;
-    last_y = y;
-    gfx_touch(a);
 }
 
 a2addr gfx_text_row(int row)
@@ -252,11 +239,17 @@ void gfx_text_fill(int row, int col0, int col1)
     gfx_touch(0);
 }
 
-static void clear_hires(a2addr page)
+/* $F3F6: the colour byte at $1C over the whole 8K, flipping as it goes. The
+ * holes between rows go too: programs that hid things there lost them. */
+static void fill_hires(void)
 {
-    int y;
-    for (y = 0; y < 192; y++)
-        memset(&a2mem[gfx_hires_row(page, y)], 0, 40);
+    a2addr page = gfx_hpage(), i;
+    for (i = 0; i < 0x2000; i++) {
+        if (page + i < 0xC000)
+            a2mem[page + i] = a2mem[ZP_HCOLOR1];
+        color_shift();
+    }
+    gfx_touch(0);
 }
 
 /* The statements are the switches the ROM flipped for each, plus a clear.
@@ -300,9 +293,7 @@ void gfx_hgr(void)
     sw_text = 0; sw_mixed = 1; sw_page2 = 0; sw_hires = 1;
     settle();
     a2mem[ZP_HPAG] = HIRES_PAGE1 >> 8;
-    clear_hires(HIRES_PAGE1);
-    last_x = last_y = 0;
-    gfx_touch(0);
+    gfx_hclr();
 }
 
 void gfx_hgr2(void)
@@ -310,16 +301,14 @@ void gfx_hgr2(void)
     sw_text = 0; sw_mixed = 0; sw_page2 = 1; sw_hires = 1;
     settle();
     a2mem[ZP_HPAG] = HIRES_PAGE2 >> 8;
-    clear_hires(HIRES_PAGE2);
-    last_x = last_y = 0;
-    gfx_touch(0);
+    gfx_hclr();
 }
 
 /* CALL 62450 ($F3F2): the page HPLOT draws on, to black. */
 void gfx_hclr(void)
 {
-    clear_hires(gfx_hpage());
-    gfx_touch(0);
+    a2mem[ZP_HCOLOR1] = 0;
+    fill_hires();
 }
 
 /* CALL 62454 ($F3F6): the same page filled with the colour byte at $1C,
@@ -327,13 +316,7 @@ void gfx_hclr(void)
  * ROM's BKGND read the byte its plotter had aligned, and a program that
  * set HCOLOR and called it without plotting got the previous colour. The
  * genuine ROM says so; see tools/diff/corpus/zp.bas. */
-void gfx_bkgnd(void)
-{
-    int y;
-    for (y = 0; y < 192; y++)
-        memset(&a2mem[gfx_hires_row(gfx_hpage(), y)], a2mem[ZP_HCOLOR1], 40);
-    gfx_touch(0);
-}
+void gfx_bkgnd(void) { fill_hires(); }
 
 /* The ROM stores the colour in both nibbles, so a POKE 48 can give the
  * odd and even rows different colours, which PLOT then honours. */
@@ -374,58 +357,156 @@ int gfx_scrn(int x, int y)
     return (y & 1) ? (b >> 4) : (b & 0x0F);
 }
 
-void gfx_hplot(int x, int y)
+/* Put the cursor at x, y. $F411. */
+void gfx_hposn(int x, int y)
 {
-    a2addr a = gfx_hires_row(gfx_hpage(), y) + x / 7;
-    int bit = x % 7;
-    unsigned char b = a2mem[a];
-
-    /* Plot only if this colour lights this column. A single green dot at an
-     * even x therefore draws nothing at all -- that is the hardware, not a
-     * bug, and it is why HGR art is full of two-pixel-wide strokes. */
-    if (hcolor_lights(x))
-        b |= (unsigned char)(1 << bit);
-    else
-        b &= (unsigned char)~(1 << bit);
-
-    /* Bit 7 belongs to the whole byte, which is why plotting one orange dot
-     * can recolour the six pixels beside it. */
-    if (a2mem[ZP_HCOLOR] & 0x80)
-        b |= 0x80;
-    else
-        b &= 0x7F;
-
-    a2mem[a] = b;
-    last_x = x;
-    last_y = y;
-    gfx_touch(a);
+    a2_setword(ZP_GBAS, gfx_hires_row(gfx_hpage(), y));
+    a2mem[ZP_HX] = (unsigned char)(x & 0xFF);
+    a2mem[ZP_HX + 1] = (unsigned char)(x >> 8);
+    a2mem[ZP_HY] = (unsigned char)y;
+    a2mem[ZP_HNDX] = (unsigned char)(x / 7);
+    a2mem[ZP_HMASK] = (unsigned char)(0x80 | (1 << (x % 7)));
+    a2mem[ZP_HCOLOR1] = a2mem[ZP_HCOLOR];
+    if ((x / 7) & 1)
+        color_shift();
 }
 
+/* The byte the cursor is in. */
+static a2addr hbyte(void) { return (a2_word(ZP_GBAS) + a2mem[ZP_HNDX]) & 0xFFFF; }
+
+/* Give the bit under the cursor its colour, and the byte its bit 7, which
+ * is why one orange dot recolours the six pixels beside it. A dot of green
+ * at an even x lights nothing at all: that is the hardware, not a bug, and
+ * it is why hi-res art is full of strokes two pixels wide. */
+static void hdot(void)
+{
+    a2addr a = hbyte();
+    unsigned char flip;
+    if (a >= 0xC000)
+        return;
+    flip = (unsigned char)((a2mem[a] ^ a2mem[ZP_HCOLOR1]) & a2mem[ZP_HMASK]);
+    if (flip) {
+        a2mem[a] ^= flip;
+        gfx_touch(a);
+    }
+}
+
+/* One dot up, right, down or left: 0 to 3, as shapes number them. Off one
+ * edge is on at the other. */
+void gfx_hmove(int dir)
+{
+    if (dir & 1) {
+        int bit = a2mem[ZP_HMASK] & 0x7F, col = a2mem[ZP_HNDX];
+        if (dir == 1) {
+            bit = (bit << 1) & 0x7F;
+            if (!bit) {
+                bit = 1;
+                col = col + 1 >= 40 ? 0 : col + 1;
+                color_shift();
+            }
+        } else {
+            bit >>= 1;
+            if (!bit) {
+                bit = 0x40;
+                col = col ? col - 1 : 39;
+                color_shift();
+            }
+        }
+        a2mem[ZP_HMASK] = (unsigned char)(0x80 | bit);
+        a2mem[ZP_HNDX] = (unsigned char)col;
+    } else {
+        a2addr base = a2_word(ZP_GBAS);
+        int y = (int)((base >> 10) & 7) | (int)(((base >> 7) & 7) << 3) |
+                (int)(((base >> 5) & 3) << 6);
+        if (dir == 0)
+            y = y ? y - 1 : 191;
+        else
+            y = y >= 191 ? 0 : y + 1;
+        a2_setword(ZP_GBAS, gfx_hires_row(base & 0xE000, y));
+    }
+}
+
+/* One dot of a shape. The collision counter goes up when DRAW finds a dot
+ * already its colour, and when XDRAW lights one that was dark. */
+void gfx_hshape_dot(int xor_mode)
+{
+    a2addr a = hbyte();
+    unsigned char m = a2mem[ZP_HMASK], b = a2mem[a];
+    if (xor_mode) {
+        if (!(b & m & 0x7F))
+            a2mem[ZP_COLLISION]++;
+        if (a < 0xC000)
+            a2mem[a] = (unsigned char)(b ^ (m & 0x7F));
+        gfx_touch(a);
+    } else {
+        if (!((b ^ a2mem[ZP_HCOLOR1]) & m))
+            a2mem[ZP_COLLISION]++;
+        hdot();
+    }
+}
+
+void gfx_hplot(int x, int y)
+{
+    gfx_hposn(x, y);
+    hdot();
+}
+
+/* $F53A. Not Bresenham: every step goes along or down, never both, so a
+ * diagonal is a staircase with solid corners, dx + dy + 1 dots in all. The
+ * colour is the last HPLOT's: an HCOLOR= in between waits for the next one
+ * that says where to start. */
 void gfx_hplot_to(int x, int y)
 {
-    /* Bresenham from the last plotted point. */
-    int x0 = last_x, y0 = last_y;
-    int dx = x - x0, dy = y - y0;
-    int sx = dx < 0 ? -1 : 1, sy = dy < 0 ? -1 : 1;
-    int err, e2;
+    int dx = x - (int)a2_word(ZP_HX), dy = y - (int)a2mem[ZP_HY];
+    int along = dx < 0 ? 3 : 1, down = dy < 0 ? 0 : 2;
+    int n, err;
+    a2addr dirty = 0;
 
     if (dx < 0) dx = -dx;
     if (dy < 0) dy = -dy;
-    err = dx - dy;
+    a2mem[ZP_HX] = (unsigned char)(x & 0xFF);
+    a2mem[ZP_HX + 1] = (unsigned char)(x >> 8);
+    a2mem[ZP_HY] = (unsigned char)y;
 
-    for (;;) {
-        gfx_hplot(x0, y0);
-        if (x0 == x && y0 == y)
+    err = dx - dy;
+    for (n = dx + dy; ; n--) {
+        /* The display hears about each byte once, when the line is done with
+         * it, not about every dot: repainting is most of what a line costs. */
+        a2addr a = hbyte();
+        unsigned char flip = (unsigned char)((a2mem[a] ^ a2mem[ZP_HCOLOR1]) &
+                                             a2mem[ZP_HMASK]);
+        if (dirty && dirty != a) {
+            gfx_touch(dirty);
+            dirty = 0;
+        }
+        if (flip && a < 0xC000) {
+            a2mem[a] ^= flip;
+            dirty = a;
+        }
+        if (n <= 0)
             break;
-        e2 = 2 * err;
-        if (e2 > -dy) { err -= dy; x0 += sx; }
-        if (e2 < dx)  { err += dx; y0 += sy; }
+        if (err >= 0) {
+            gfx_hmove(along);
+            err -= dy;
+        } else {
+            gfx_hmove(down);
+            err += dx;
+        }
     }
-    last_x = x;
-    last_y = y;
+    if (dirty)
+        gfx_touch(dirty);
 }
 
-void gfx_last(int *x, int *y) { *x = last_x; *y = last_y; }
+/* $F5CB: read the cursor back into the coordinates. */
+void gfx_hfind(void)
+{
+    a2addr base = a2_word(ZP_GBAS);
+    int m = a2mem[ZP_HMASK] & 0x7F, x = a2mem[ZP_HNDX] * 7;
+    while (m > 1) { m >>= 1; x++; }
+    a2_setword(ZP_HX, (a2addr)x);
+    a2mem[ZP_HY] = (unsigned char)(((base >> 10) & 7) | (((base >> 7) & 7) << 3) |
+                                   (((base >> 5) & 3) << 6));
+}
 
 int gfx_hires_locate(a2addr a, int *y, int *col)
 {

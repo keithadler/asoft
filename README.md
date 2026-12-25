@@ -68,7 +68,8 @@ page to a BMP).
 
 ```
 src/          the interpreter, portable C89
-  mbf.c         5-byte MBF floats: pack, unpack, and Applesoft's PRINT format
+  mbf.c         5-byte MBF floats: pack and unpack, as they sit in memory
+  fac.c         the ROM's arithmetic, functions and number printing, bit for bit
   token.c       the ROM keyword table, tokenizer and LIST expander
   a2mem.c       the 64K memory image: program, variables, arrays, strings, GC
   gfx.c         lo-res and hi-res plotting into real page memory
@@ -239,10 +240,10 @@ how DOSBox stands in for old machines:
 
 | DOSBox cycles | about the speed of | statements a second |
 |---|---|---|
-| 3,000 | a 286 at 8 MHz | 339 |
-| 20,000 | a 486 at 33 MHz | 2,289 |
-| 200,000 | a fast Pentium | 24,638 |
-| (native) | this Mac | 7,700,000 |
+| 3,000 | a 286 at 8 MHz | 337 |
+| 20,000 | a 486 at 33 MHz | 2,266 |
+| 200,000 | a fast Pentium | 22,174 |
+| (native) | this Mac | 5,600,000 |
 
 That is a steady 8.5 DOSBox cycles per statement across the range, so the
 numbers extrapolate: an 8088 at 4.77 MHz, at roughly 300 cycles, would run
@@ -322,12 +323,13 @@ Apple \]\[+ emulator with the genuine firmware — and diffs the output.
 BOBBIN=/path/to/bobbin python3 tools/diff/run.py
 ```
 
-Nineteen programs cover number formatting, transcendentals, strings, control
-flow, `DATA`/`READ`, `DEF FN`, arrays, `POS`/`HTAB`, `ONERR` and the error
-codes at `PEEK(222)`, the tokenizer, `FRE(0)` and the zero-page pointers, and
-a few real workloads. **Seventeen of the twenty are byte-identical to the
-ROM**, error messages, memory sizes and `?BAD SUBSCRIPT ERROR IN 60`
-included. The harness has already earned its keep twice:
+Twenty-five programs cover number formatting, transcendentals, `RND`, strings,
+control flow, `DATA`/`READ`, `DEF FN`, arrays, `POS`/`HTAB`, `ONERR` and the
+error codes at `PEEK(222)`, the tokenizer, `FRE(0)` and the zero-page pointers,
+the string collector running out of room, hi-res lines and shapes by checksum
+of the page, and a few real workloads. **All twenty-five are identical to the
+ROM**, error messages, memory sizes and `?BAD SUBSCRIPT ERROR IN 60` included.
+The harness has earned its keep:
 
 - Error messages here were missing the ROM's ` ERROR` suffix —
   `?OUT OF DATA IN 250` against the machine's `?OUT OF DATA ERROR IN 250`.
@@ -337,16 +339,16 @@ included. The harness has already earned its keep twice:
   where it should be. The bug was folklore, faithfully implemented; it has
   been removed, and `POS` now matches the hardware.
 
-The three that still differ, and why:
+Others it has settled since:
 
-- **`SIN`/`COS`/`ATN`** disagree with the ROM in the ninth significant digit
-  on some arguments — this build computes them in host precision and rounds,
-  where the ROM ran its own polynomials in 5-byte floats. The ROM's
-  `ATN(1) * 4` is `3.14159266`; this build says `3.14159265`, which is
-  correct and therefore wrong. Matching bit-for-bit means reimplementing the
-  ROM's polynomial evaluation in MBF arithmetic.
-- **`RND`** is not the ROM's generator, so seeded sequences differ.
-  `RND(0)` repeating the last value does match.
+- Arithmetic was the host's doubles, rounded, and so were `SIN`, `COS`, `ATN`
+  and the rest, which disagreed with the ROM in the ninth digit. `fac.c` now
+  does what the ROM did: `ATN(1) * 4` is `3.14159266`, and a seeded `RND`
+  gives the machine's own sequence.
+- Creating a variable did not clear away dead strings first, so a program
+  short of memory could stop with `?OUT OF MEMORY` where the machine carried on.
+- `HPLOT TO` drew Bresenham lines. The ROM's go along or down but never both
+  at once, so they have more dots.
 
 ## Known differences from the reference build
 
@@ -354,13 +356,15 @@ Deliberate, except the first:
 
 | | this build | reference |
 |---|---|---|
-| `FRE(0)` after `TESTS.BAS` | 35492 | 35491 |
+| `FRE(0)` in `TESTS.BAS` | -30027 | 35508 |
 | `PRINT 1E-5` | `1E-05` | `-4` |
-| `LEFT$("ABC",0)` | `""` | `?ILLEGAL QUANTITY` |
+| `DIM A` | makes `A` | `?SYNTAX ERROR` |
 | `LOAD`, `SAVE`, calling `DEF FN` | work | `?SYNTAX ERROR` |
 | `PLOT`, `HPLOT` | draw into page memory | parsed and ignored |
 
-The `FRE(0)` byte is the one unexplained difference. Every allocation rule was
+`FRE(0)` is signed, as the ROM printed it: anything over 32767 comes out
+negative, and adding 65536 gives 35509. The byte that leaves over is the one
+unexplained difference. Every allocation rule was
 measured and matched — program storage is byte-exact line by line, scalars cost
 7, arrays 7+5n, literals cost nothing, `READ` copies — so what is left is a
 single byte of collector residue inside a binary whose source is gone.
@@ -390,7 +394,9 @@ toolchain here and Turbo Vision does not build under Open Watcom, so it is
 written to the API but unverified. Its pane contents and layout are checked
 separately through `panes.c` and `tools/layout.c`.
 
-Shape-table `DRAW`/`XDRAW`, sound, and `PR#`/`IN#` are parsed and ignored.
+`USR` and `&` need a program's own machine code, and there is no 6502 here to
+run it: `&` is ignored and `USR` gives 0, or `?ILLEGAL QUANTITY` before a
+program has set it up.
 
 ## Running other people's programs
 
@@ -422,8 +428,9 @@ Applesoft has always taken a list of variables there and programs written for
 real machines use it, so that is implemented -- see the note below, because it
 is the one place this deliberately parts company with the reference.
 
-Six programs still fail, and none of them is a bug here: one relies on `DIM A`
-without a subscript, which the reference rejects too; one is defeated by the
+Six programs failed when this was measured, and none of them is a bug here: one
+relied on `DIM A` without a subscript, which the reference rejects but the ROM
+takes, and which works here now; one is defeated by the
 greedy tokenizer, which is a deliberate ROM bug and which `-n` gets past; one
 is Microsoft BASIC (`DEFINT A-Z`); one uses string `DEF FN`, which Applesoft
 has never had; and two are wrapped listings rather than source, their DATA
@@ -486,15 +493,10 @@ written down in `tests/local/` instead.
 A third difference is not a divergence but a bug in the reference: `2 ^ 200`
 hangs it. Overflow raises `?OVERFLOW` here, as it should.
 
-- `FRE(0)` reads one byte higher than the reference: 35492 against 35491, one
-  byte of collector residue.
-- `ATN` differs by one in the ninth significant digit on some arguments --
-  `ATN(1)` gives .785398163 against the reference's .785398164. Every other
-  function matches exactly. The reference is not using the host's `atan`, nor
-  the Applesoft ROM's polynomial: neither reproduces its values, and the
-  differences run in both directions, which is the signature of some third
-  approximation. Twelve sampled arguments were not enough to identify it, so
-  this is left as a known difference rather than guessed at.
+- `FRE(0)` is one byte higher than the reference once its sign is allowed for:
+  one byte of collector residue.
+- `SIN`, `ATN` and the rest give the ROM's answers. The reference uses some
+  other approximation and differs in the ninth digit on some arguments.
 
 The tokenizer bug behind `ATN` was real and is fixed: `AT` is a prefix of
 `ATN` and the table listed `AT` first, so `ATN(1)` came apart into `AT`
@@ -542,14 +544,14 @@ hold what you want without the byte reading as the terminator; `tools/mkshape.py
 encodes vectors into a table and emits the `DATA` statements.
 
 `ROT=` and `SCALE=` live in zero page at $F9 and $E7, so `POKE 249,16` and
-`ROT=16` are the same thing. `SCALE=0` means 256, not "no scale". Every plot
-that lands on an already-lit pixel bumps the collision counter at $EA, so a
-program can tell that two shapes overlap without reading the screen back.
+`ROT=16` are the same thing. `SCALE=0` means 256, not "no scale". The counter
+at $EA starts from zero for each shape and goes up when `DRAW` finds a dot
+already its colour, or `XDRAW` lights a dark one, so a program can tell that
+two shapes overlap without reading the screen back.
 
-One deliberate divergence: the ROM only turns cleanly at the quadrants, and in
-between walks a distorted version of the shape that depends on the scale.
-`ROT=` here rounds to the nearest quadrant instead -- right on the multiples of
-16 that programs actually use, an approximation elsewhere.
+`ROT=` turns a shape the ROM's way: cleanly at the multiples of 16, and in
+between by a distorted walk that depends on the scale. A shape that runs off
+one edge comes back on at the other, as it did.
 
 ### Programs
 

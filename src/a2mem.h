@@ -51,11 +51,13 @@
 #define ZP_COLOR    0x30          /* COLOR= n, stored as n * 17 */
 #define ZP_INVFLG   0x32          /* $FF normal, $3F inverse, $7F flash */
 #define ZP_PROMPT   0x33          /* the prompt character, "]" */
+#define ZP_RNDSEED  0xC9          /* RND's state, five bytes packed */
 #define ZP_RUNFLAG  0xD6          /* bit 7 set: every command is RUN */
 #define ZP_HCOLOR   0xE4          /* HCOLOR= as the byte pattern it plots */
 #define ZP_HPAG     0xE6          /* high byte of the page HPLOT draws on */
 #define SPKR        0xC030        /* the speaker: any access clicks it */
 
+#define ZP_SPEED    0xF1          /* SPEED=, as a delay */
 #define ZP_SCALE    0xE7          /* SCALE= */
 #define ZP_SHAPE    0xE8          /* pointer to the shape table */
 #define ZP_COLLISION 0xEA         /* bumped whenever DRAW hits a lit pixel */
@@ -67,6 +69,10 @@
 typedef unsigned int a2addr;
 
 extern unsigned char a2mem[A2_MEMSIZE];
+
+/* The most subscripts an array can have here. The ROM allowed 88, which no
+ * array could fill. */
+#define A2_MAXDIMS 8
 
 /* A string as Applesoft sees one: a length and a pointer into the image.
  * The bytes may sit in program text (for a literal) or in string space. */
@@ -124,6 +130,11 @@ int a2_array_exists(const char *name, int type);
 /* Reserve len bytes at the bottom of string space. Returns 0 if there is no
  * room even after a collection. */
 a2addr a2_str_alloc(int len);
+/* Strings held by an expression rather than a variable. The collector moves
+ * these too, and updates them where they are. */
+#define A2_MAXPINS 48
+extern a2str *a2_pins[A2_MAXPINS];
+extern int a2_npins;
 void   a2_gc(void);
 long   a2_fre(void);
 

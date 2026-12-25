@@ -60,10 +60,10 @@ check: build/asoft build/asoft-ide build/dossim
 	@./tests/run_capture.sh attoamb
 	@./tests/run_capture.sh atthen
 	@./tests/run_capture.sh spacedkw
-	@./tests/run_capture.sh dimscalar
 	@./tests/run_capture.sh errors
 	@./tests/run_capture.sh inputget
 	@./tests/run_local.sh nextlist
+	@./tests/run_local.sh dimscalar
 	@./tests/run_local.sh apple
 	@./tests/run_local.sh rom
 	@./tests/run_local.sh formats

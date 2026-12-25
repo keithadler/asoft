@@ -37,7 +37,7 @@ mkdir -p web/bundle
 # -0        8086 instructions only, so it runs on anything that runs DOS;
 #           the default floating point (-fpi) is 8087 code with the emulator
 #           linked in, so no coprocessor is needed either
-CORE="src/mbf.c src/token.c src/a2mem.c src/errs.c src/bugs.c src/gfx.c \
+CORE="src/mbf.c src/fac.c src/token.c src/a2mem.c src/errs.c src/bugs.c src/gfx.c \
       src/hires.c src/shape.c src/pace.c src/screen.c src/panes.c src/interp.c \
       src/appletext.c src/applefont.c src/printer.c src/sound_dos.c src/dos33.c"
 

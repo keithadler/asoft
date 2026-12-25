@@ -1,4 +1,5 @@
 #include "mbf.h"
+#include "fac.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -103,86 +104,7 @@ double mbf_round(double v)
     return mbf_unpack(&m);
 }
 
-void mbf_format(double v, char *buf)
-{
-    char digits[32];
-    char *p = buf;
-    int dexp, i, ndig;
-    int negative;
-
-    if (v == 0.0) {
-        strcpy(buf, "0");
-        return;
-    }
-
-    negative = (v < 0.0);
-    if (negative)
-        v = -v;
-
-    /* Round to the nine significant digits Applesoft prints, and read the
-     * decimal exponent back off the result so the carry in 9999999999 ->
-     * 1E+10 is already accounted for. */
-    sprintf(digits, "%.8E", v);
-    {
-        char *e = strchr(digits, 'E');
-        dexp = atoi(e + 1);
-        *e = '\0';
-    }
-
-    /* digits now looks like "1.07374182"; strip the point to get the mantissa
-     * digits on their own. */
-    {
-        char m[16];
-        int n = 0;
-        for (i = 0; digits[i]; i++)
-            if (digits[i] != '.')
-                m[n++] = digits[i];
-        m[n] = '\0';
-        /* Applesoft never shows trailing zeros. */
-        while (n > 1 && m[n - 1] == '0')
-            m[--n] = '\0';
-        ndig = n;
-        strcpy(digits, m);
-    }
-
-    if (negative)
-        *p++ = '-';
-
-    if (dexp >= -2 && dexp <= 8) {
-        /* Fixed point. */
-        if (dexp < 0) {
-            *p++ = '.';
-            for (i = 0; i < -dexp - 1; i++)
-                *p++ = '0';
-            for (i = 0; i < ndig; i++)
-                *p++ = digits[i];
-        } else {
-            for (i = 0; i <= dexp; i++)
-                *p++ = (i < ndig) ? digits[i] : '0';
-            if (ndig > dexp + 1) {
-                *p++ = '.';
-                for (i = dexp + 1; i < ndig; i++)
-                    *p++ = digits[i];
-            }
-        }
-    } else {
-        /* Scientific, always a signed two-digit exponent. */
-        *p++ = digits[0];
-        if (ndig > 1) {
-            *p++ = '.';
-            for (i = 1; i < ndig; i++)
-                *p++ = digits[i];
-        }
-        *p++ = 'E';
-        *p++ = (dexp < 0) ? '-' : '+';
-        {
-            int a = dexp < 0 ? -dexp : dexp;
-            *p++ = (char)('0' + (a / 10) % 10);
-            *p++ = (char)('0' + a % 10);
-        }
-    }
-    *p = '\0';
-}
+void mbf_format(double v, char *buf) { fac_format(v, buf); }
 
 int mbf_literal_len(const char *s)
 {
@@ -221,14 +143,6 @@ int mbf_parse(const char *s, double *out)
         return 0;
     s += n;
 
-    {
-        char tmp[40];
-        int n = (int)(s - start);
-        if (n > (int)sizeof(tmp) - 1)
-            n = (int)sizeof(tmp) - 1;
-        memcpy(tmp, start, (size_t)n);
-        tmp[n] = '\0';
-        *out = mbf_round(atof(tmp));
-    }
+    *out = fac_parse(start, n);
     return (int)(s - start);
 }

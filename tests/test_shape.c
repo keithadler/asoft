@@ -120,11 +120,14 @@ int main(void)
     shape_draw(TABLE, 1, 70, 70, 0, 1, 0);
     check("every pixel collides the second time", a2mem[ZP_COLLISION], 4);
 
-    /* --- off the edge ---------------------------------------------------- */
+    /* --- off the edge ----------------------------------------------------
+     * Off one side is on at the other, on the same row: tools/diff's
+     * hires.bas has the genuine ROM doing it. */
     gfx_hgr();
     shape_draw(TABLE, 1, 278, 100, 0, 1, 0);   /* runs off the right */
-    check("clipped, not wrapped", lit_count(), 2);
-    pixel("nothing wrapped to the next row", 0, 101, 0);
+    check("wrapped, not clipped", lit_count(), 4);
+    pixel("wrapped to the left edge", 0, 100, 1);
+    pixel("and not to the next row", 0, 101, 0);
 
     printf("test_shape: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;

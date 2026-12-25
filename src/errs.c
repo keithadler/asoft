@@ -12,6 +12,8 @@ static const struct { int code; const char *msg; } table[] = {
     { ERR_BADSUBSCRIPT,     "BAD SUBSCRIPT" },
     { ERR_REDIMD,           "REDIM'D ARRAY" },
     { ERR_DIVBYZERO,        "DIVISION BY ZERO" },
+    { ERR_CANTCONT,         "CAN'T CONTINUE" },
+    { ERR_ILLEGALDIRECT,    "ILLEGAL DIRECT" },
     { ERR_TYPEMISMATCH,     "TYPE MISMATCH" },
     { ERR_STRINGTOOLONG,    "STRING TOO LONG" },
     { ERR_FORMULATOOCOMPLEX,"FORMULA TOO COMPLEX" },

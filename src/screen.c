@@ -176,9 +176,9 @@ void scr_spc(int n)
 
 void scr_tab(int target)
 {
-    /* TAB( never moves left. */
-    while (CH < target)
-        scr_putc(' ');
+    /* TAB( never moves left, and past the edge it wraps: it prints spaces,
+     * as many as the distance was when it started. */
+    scr_spc(target - CH);
 }
 
 void scr_htab(int n)

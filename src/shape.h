@@ -11,19 +11,24 @@
  * point $E8/$E9 at it.
  *
  * DRAW plots in the current HCOLOR; XDRAW inverts instead, which is how a
- * shape is erased by drawing it a second time in the same place. Every plot
- * that lands on an already-lit pixel bumps the collision counter at $EA, so a
- * program can tell whether two shapes overlap without reading the screen.
+ * shape is erased by drawing it a second time in the same place. The count at
+ * $EA starts from zero each time and says how much of the shape was already
+ * there, so a program can tell whether two overlap without reading the
+ * screen.
  */
 #ifndef ASOFT_SHAPE_H
 #define ASOFT_SHAPE_H
 
 #include "a2mem.h"
 
-/* Draw shape number n (1-based, as Applesoft counts them) at x, y. Returns 0
- * if the shape number is out of range for the table, which the caller turns
- * into ILLEGAL QUANTITY. rot and scale are read from zero page by the caller
- * so that a program POKEing $E7 or $F9 directly gets the same result. */
-int shape_draw(a2addr table, int n, int x, int y, int rot, int scale, int xor_mode);
+/* Draw shape number n (1-based, as Applesoft counts them) from x, y, or from
+ * wherever the hi-res cursor is when x is negative. Returns 0 if the number
+ * is not in the table, which the caller turns into ILLEGAL QUANTITY. rot and
+ * scale are read from zero page by the caller so that a program POKEing $E7
+ * or $F9 directly gets the same result; scale 0 is 256. */
+int  shape_draw(a2addr table, int n, int x, int y, int rot, int scale, int xor_mode);
+
+/* The same from the shape's own address, as machine code asked: $F601. */
+void shape_draw_at(a2addr shape, int rot, int scale, int xor_mode);
 
 #endif

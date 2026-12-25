@@ -20,6 +20,9 @@ void a2_setword(a2addr a, a2addr v)
     a2mem[(a + 1) & 0xFFFF] = (unsigned char)((v >> 8) & 0xFF);
 }
 
+a2str *a2_pins[A2_MAXPINS];
+int a2_npins;
+
 void a2_init(void)
 {
     /* Cleared in two halves: the image is exactly 64K, and a 16-bit host
@@ -29,6 +32,14 @@ void a2_init(void)
     memset(a2mem + A2_MEMSIZE / 2, 0, A2_MEMSIZE / 2);
     a2_setword(ZP_TXTTAB, A2_TXTTAB);
     a2_setword(ZP_MEMSIZ, A2_HIMEM);
+    /* What a cold start leaves in RND's seed. The ROM copies one byte too
+     * few, so the fifth is whatever the RAM powered up holding, usually
+     * $FF. It decides the whole sequence. */
+    a2mem[ZP_RNDSEED] = 0x80;
+    a2mem[ZP_RNDSEED + 1] = 0x4F;
+    a2mem[ZP_RNDSEED + 2] = 0xC7;
+    a2mem[ZP_RNDSEED + 3] = 0x52;
+    a2mem[ZP_RNDSEED + 4] = 0xFF;
     a2_new();
 }
 
@@ -188,6 +199,17 @@ static void name_bytes(const char *name, int type, unsigned char *b)
     }
 }
 
+/* Is there room for this many bytes more of variables? Strings nobody holds
+ * any longer are cleared away before the answer is no, as the ROM did. */
+static int room_for(long bytes)
+{
+    long strend = (long)a2_word(ZP_STREND);
+    if (strend + bytes < (long)a2_word(ZP_FRETOP))
+        return 1;
+    a2_gc();
+    return strend + bytes < (long)a2_word(ZP_FRETOP);
+}
+
 a2addr a2_var(const char *name, int type, int create)
 {
     unsigned char want[2];
@@ -206,7 +228,7 @@ a2addr a2_var(const char *name, int type, int create)
 
     /* New scalars go at ARYTAB; the arrays above shuffle up by 7. */
     strend = a2_word(ZP_STREND);
-    if (strend + 7 >= a2_word(ZP_FRETOP))
+    if (!room_for(7L))
         return 0;
 
     memmove(&a2mem[arytab + 7], &a2mem[arytab], (size_t)(strend - arytab));
@@ -259,9 +281,10 @@ a2addr a2_array_dim(const char *name, int type, const int *dims, int ndims,
     for (i = 0; i < ndims; i++) {
         if (dims[i] < 0) { *err = ERR_BADSUBSCRIPT; return 0; }
         count *= (long)dims[i] + 1;
+        if (count > 0xFFFFL) { *err = ERR_OUTOFMEM; return 0; }
     }
     bytes = hdr + count * elem_size(type);
-    if (strend + bytes >= (long)a2_word(ZP_FRETOP)) {
+    if (!room_for(bytes)) {
         *err = ERR_OUTOFMEM;
         return 0;
     }
@@ -402,14 +425,39 @@ void a2_gc(void)
                 }
             }
         }
+        {
+            int i, pinned = -1;
+            for (i = 0; i < a2_npins; i++) {
+                a2addr a = a2_pins[i]->addr;
+                if (a2_pins[i]->len && a > strend2 && a < dest &&
+                    (a > best || (a == best && !best_slot))) {
+                    best = a;
+                    best_slot = 0;
+                    pinned = i;
+                }
+            }
+            if (pinned >= 0) {
+                a2addr from = best, to = dest - a2_pins[pinned]->len;
+                memmove(&a2mem[to], &a2mem[from], (size_t)a2_pins[pinned]->len);
+                for (i = 0; i < a2_npins; i++)
+                    if (a2_pins[i]->addr == from)
+                        a2_pins[i]->addr = to;
+                dest = to;
+                continue;
+            }
+        }
         if (!best_slot)
             break;
 
         {
             int len = a2mem[best_slot];
             a2addr to = dest - len;
+            int i;
             memmove(&a2mem[to], &a2mem[best], (size_t)len);
             a2_setword(best_slot + 1, to);
+            for (i = 0; i < a2_npins; i++)
+                if (a2_pins[i]->addr == best)
+                    a2_pins[i]->addr = to;
             dest = to;
         }
     }

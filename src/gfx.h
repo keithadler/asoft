@@ -126,10 +126,12 @@ void gfx_vlin(int y1, int y2, int x);
 int  gfx_scrn(int x, int y);              /* SCRN(x,y) */
 
 int  gfx_hscrn(int x, int y);             /* is this hi-res pixel lit? */
-void gfx_hxor(int x, int y);              /* toggle it, which is what XDRAW does */
 
 void gfx_hplot(int x, int y);             /* hi-res, x 0..279 y 0..191 */
 void gfx_hplot_to(int x, int y);          /* line from the last point */
-void gfx_last(int *x, int *y);
+void gfx_hposn(int x, int y);             /* move there, plot nothing */
+void gfx_hmove(int dir);                  /* one dot: 0 up, 1 right, 2 down, 3 left */
+void gfx_hshape_dot(int xor_mode);        /* DRAW's dot, or XDRAW's */
+void gfx_hfind(void);
 
 #endif

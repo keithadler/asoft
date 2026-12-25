@@ -2,6 +2,7 @@
 #include "a2mem.h"
 #include "bugs.h"
 #include "errs.h"
+#include "fac.h"
 #include "gfx.h"
 #include "host.h"
 #include "mbf.h"
@@ -26,6 +27,7 @@ typedef struct {
     int   is_str;
     double num;
     a2str str;
+    int   tmp;                    /* a string no variable owns yet */
 } value;
 
 typedef struct {
@@ -52,6 +54,8 @@ static double kbd_peek(a2addr addr);   /* the keyboard soft switches */
 
 static int   running;
 static int   quitting;
+static int   tracing;             /* TRACE */
+static const unsigned char *stmt_ip;   /* where this statement began */
 static long  stopped_line;        /* where STOP left off, for CONT */
 static int   stopped_offset;
 
@@ -61,6 +65,7 @@ static int    data_offset;
 static long  onerr_line;
 static int   last_error = ERR_NONE;
 static long  last_error_line;
+static int   last_error_offset;   /* the statement, for RESUME */
 
 static jmp_buf err_jmp;
 
@@ -132,6 +137,12 @@ static a2str str_make(const char *bytes, int len)
     return s;
 }
 
+/* A collection moves every string it knows about, and it knows about
+ * variables. A string an expression is still holding is not in one, so it
+ * is pinned while anything else is evaluated. */
+static void pin(value *v)   { if (v->is_str && a2_npins < A2_MAXPINS) a2_pins[a2_npins++] = &v->str; }
+static void unpin(value *v) { if (v->is_str && a2_npins > 0) a2_npins--; }
+
 /* Copy a string out of the memory image into a C buffer. */
 static void str_read(const a2str *s, char *buf)
 {
@@ -150,21 +161,37 @@ static int str_cmp(const a2str *a, const a2str *b)
 
 /* --------------------------------------------------------- number store */
 
-/* Every arithmetic result passes through here, which is also where a value
- * too large for the accumulator has to be caught: the machine raised
- * OVERFLOW rather than quietly handing back its largest number. */
-static double num_round(double v)
+/* Arithmetic goes through the ROM's accumulator (fac.c) unless the rounding
+ * misfeature has been switched off, when it is the host's. A value too large
+ * for the machine is OVERFLOW either way. */
+#define ROM_MATH (bug_enabled[BUG_MBF_ROUNDING])
+
+static double checked(double v)
+{
+    switch (fac_status()) {
+    case FAC_OVERFLOW: raise_err(ERR_OVERFLOW); break;
+    case FAC_DIVZERO:  raise_err(ERR_DIVBYZERO); break;
+    case FAC_ILLEGAL:  raise_err(ERR_ILLEGALQTY); break;
+    default: break;
+    }
+    return v;
+}
+
+/* The same check for a result the host worked out. */
+static double host_num(double v)
 {
     mbf_t m;
     if (!mbf_pack(v, &m))
         raise_err(ERR_OVERFLOW);
-    return bug_enabled[BUG_MBF_ROUNDING] ? mbf_round(v) : v;
+    return v;
 }
 
 static void store_num(a2addr slot, double v)
 {
     mbf_t m;
-    if (!mbf_pack(num_round(v), &m))
+    if (ROM_MATH)
+        v = checked(fac_round(v));
+    if (!mbf_pack(v, &m))
         raise_err(ERR_OVERFLOW);
     memcpy(&a2mem[slot], m.b, MBF_SIZE);
 }
@@ -220,7 +247,7 @@ static a2addr lvalue(int *type)
         raise_err(ERR_SYNTAX);
 
     if (*ip == '(') {
-        int idx[4], nd = 0, err;
+        int idx[A2_MAXDIMS], nd = 0, err;
         a2addr slot;
         ip++;
         do {
@@ -228,10 +255,10 @@ static a2addr lvalue(int *type)
             eval(&v);
             if (v.is_str)
                 raise_err(ERR_TYPEMISMATCH);
-            if (nd >= 4)
+            if (nd >= A2_MAXDIMS)
                 raise_err(ERR_BADSUBSCRIPT);
             if (v.num < 0 || v.num > 32767)
-                raise_err(ERR_BADSUBSCRIPT);
+                raise_err(ERR_ILLEGALQTY);
             idx[nd++] = (int)v.num;
         } while (eat(','));
         expect(')');
@@ -255,6 +282,7 @@ static a2addr lvalue(int *type)
 static void load_value(a2addr slot, int type, value *out)
 {
     out->is_str = (type == VT_STR);
+    out->tmp = 0;
     if (out->is_str)
         a2_str_get(slot, &out->str);
     else
@@ -267,10 +295,19 @@ static void store_value(a2addr slot, int type, const value *v)
 {
     if ((type == VT_STR) != v->is_str)
         raise_err(ERR_TYPEMISMATCH);
-    if (type == VT_STR)
-        a2_str_put(slot, &v->str);
-    else if (type == VT_INT) {
-        long n = (long)v->num;
+    if (type == VT_STR) {
+        a2str c = v->str;
+        /* A string that belongs to another variable is copied, so no two
+         * ever share one; a fresh one is simply taken, and a literal stays
+         * where it is in the program. */
+        if (!v->tmp && c.len && c.addr >= a2_word(ZP_FRETOP)) {
+            char b[256];
+            str_read(&c, b);
+            c = str_make(b, c.len);
+        }
+        a2_str_put(slot, &c);
+    } else if (type == VT_INT) {
+        long n = (long)floor(v->num);
         if (n < -32767 || n > 32767)
             raise_err(ERR_ILLEGALQTY);
         a2mem[slot] = (unsigned char)((n >> 8) & 0xFF);
@@ -327,6 +364,7 @@ static void primary(value *out)
         while (ip[len] && ip[len] != '"')
             len++;
         out->is_str = 1;
+        out->tmp = !in_image();
         out->str.len = (unsigned char)len;
         if (in_image()) {
             out->str.addr = (a2addr)(cur_line + 4 +
@@ -346,11 +384,19 @@ static void primary(value *out)
     if (isdigit((unsigned char)*ip) || *ip == '.') {
         double v;
         int n = mbf_parse((const char *)ip, &v);
-        if (!n)
-            raise_err(ERR_SYNTAX);
+        if (!n) {
+            v = 0;                       /* a point by itself is zero */
+            n = 1;
+        }
         ip += n;
+        /* An E with no digits after it still belongs to the number. */
+        if (*ip == 'E') {
+            ip++;
+            if (*ip == T_MINUS || *ip == T_PLUS)
+                ip++;
+        }
         out->is_str = 0;
-        out->num = v;
+        out->num = checked(v);
         return;
     }
 
@@ -371,20 +417,30 @@ static void primary(value *out)
         a2addr slot;
         const unsigned char *save = ip;
         char name[3];
-        int t2;
-        /* Reading an undefined variable must not create an array by
-         * accident, but Applesoft does create scalars on read, initialised
-         * to zero or the empty string. */
-        (void)save; (void)name; (void)t2;
-        slot = lvalue(&type);
+        read_name(name, &type);
+        if (*ip == '(') {
+            ip = save;
+            slot = lvalue(&type);
+        } else {
+            /* Reading a variable that does not exist yet does not make one.
+             * It matters: a new scalar pushes every array up by seven bytes,
+             * and A(1) = X has already worked out where A(1) is. */
+            slot = a2_var(name, type, 0);
+        }
+        if (!slot) {
+            out->is_str = (type == VT_STR);
+            out->tmp = 0;
+            out->num = 0;
+            out->str.len = 0;
+            out->str.addr = a2_word(ZP_FRETOP);
+            return;
+        }
         load_value(slot, type, out);
         return;
     }
 
     raise_err(ERR_SYNTAX);
 }
-
-static void rel_expr(value *out);
 
 static void unary_expr(value *out)
 {
@@ -399,14 +455,10 @@ static void unary_expr(value *out)
         unary_expr(out);
         return;
     }
-    /* NOT is a unary operator wherever a term can start, not only at the head
-     * of an expression -- POKE 49236 + NOT SC,0 is real code, and it needs
-     * NOT to be reachable after a "+". Its operand is taken at relational
-     * precedence, which binds tighter than NOT itself, so NOT X + 1 is
-     * NOT (X + 1) while 3 + NOT X is 3 + (NOT X). Nested NOT works because
-     * that path comes back through here. */
+    /* NOT is a unary operator that binds as tightly as a minus sign: the
+     * ROM gives both the top precedence, so NOT A = B is (NOT A) = B. */
     if (eat(T_NOT)) {
-        rel_expr(out);
+        unary_expr(out);
         if (out->is_str)
             raise_err(ERR_TYPEMISMATCH);
         out->num = (out->num == 0.0) ? 1.0 : 0.0;
@@ -415,17 +467,22 @@ static void unary_expr(value *out)
     primary(out);
 }
 
+/* Left to right, as everything else is: 2^3^2 is 64. */
 static void pow_expr(value *out)
 {
     unary_expr(out);
-    if (eat(T_CARET)) {
+    while (eat(T_CARET)) {
         value rhs;
-        pow_expr(&rhs);              /* right associative */
+        unary_expr(&rhs);
         if (out->is_str || rhs.is_str)
             raise_err(ERR_TYPEMISMATCH);
+        if (ROM_MATH) {
+            out->num = checked(fac_pow(out->num, rhs.num));
+            continue;
+        }
         if (out->num < 0 && rhs.num != floor(rhs.num))
             raise_err(ERR_ILLEGALQTY);
-        out->num = num_round(pow(out->num, rhs.num));
+        out->num = host_num(pow(out->num, rhs.num));
     }
 }
 
@@ -445,9 +502,11 @@ static void mul_expr(value *out)
             if (div) {
                 if (rhs.num == 0.0)
                     raise_err(ERR_DIVBYZERO);
-                out->num = num_round(out->num / rhs.num);
+                out->num = ROM_MATH ? checked(fac_div(out->num, rhs.num))
+                                    : host_num(out->num / rhs.num);
             } else {
-                out->num = num_round(out->num * rhs.num);
+                out->num = ROM_MATH ? checked(fac_mul(out->num, rhs.num))
+                                    : host_num(out->num * rhs.num);
             }
         }
     }
@@ -463,20 +522,27 @@ static void add_expr(value *out)
         else return;
         {
             value rhs;
+            pin(out);
             mul_expr(&rhs);
+            unpin(out);
             if (out->is_str || rhs.is_str) {
-                char a[256], b[256];
+                static char a[256];      /* static: this recurses */
                 if (sub || !out->is_str || !rhs.is_str)
                     raise_err(ERR_TYPEMISMATCH);
                 if ((int)out->str.len + (int)rhs.str.len > 255)
                     raise_err(ERR_STRINGTOOLONG);
-                str_read(&out->str, a);
-                str_read(&rhs.str, b);
-                strcat(a, b);
-                out->str = str_make(a, (int)strlen(a));
+                /* By length, not by terminator: CHR$(0) is a character. */
+                memcpy(a, &a2mem[out->str.addr], (size_t)out->str.len);
+                memcpy(a + out->str.len, &a2mem[rhs.str.addr], (size_t)rhs.str.len);
+                out->str = str_make(a, (int)out->str.len + (int)rhs.str.len);
+                out->tmp = 1;
                 continue;
             }
-            out->num = num_round(sub ? out->num - rhs.num : out->num + rhs.num);
+            if (ROM_MATH)
+                out->num = checked(sub ? fac_sub(out->num, rhs.num)
+                                       : fac_add(out->num, rhs.num));
+            else
+                out->num = host_num(sub ? out->num - rhs.num : out->num + rhs.num);
         }
     }
 }
@@ -499,45 +565,43 @@ static void rel_expr(value *out)
         {
             value rhs;
             int c;
+            pin(out);
             add_expr(&rhs);
+            unpin(out);
             if (out->is_str != rhs.is_str)
                 raise_err(ERR_TYPEMISMATCH);
             if (out->is_str)
                 c = str_cmp(&out->str, &rhs.str);
             else
-                c = (out->num < rhs.num) ? -1 : (out->num > rhs.num) ? 1 : 0;
+                c = ROM_MATH ? -fac_cmp(rhs.num, out->num)
+                  : (out->num < rhs.num) ? -1 : (out->num > rhs.num) ? 1 : 0;
             out->is_str = 0;
             out->num = ((c < 0 && lt) || (c == 0 && eq) || (c > 0 && gt)) ? 1.0 : 0.0;
         }
     }
 }
 
-static void not_expr(value *out)
-{
-    if (eat(T_NOT)) {
-        not_expr(out);
-        if (out->is_str)
-            raise_err(ERR_TYPEMISMATCH);
-        out->num = (out->num == 0.0) ? 1.0 : 0.0;
-        return;
-    }
-    rel_expr(out);
-}
-
 static void and_expr(value *out)
 {
-    not_expr(out);
+    rel_expr(out);
     while (eat(T_AND)) {
         value rhs;
-        not_expr(&rhs);
+        rel_expr(&rhs);
         if (out->is_str || rhs.is_str)
             raise_err(ERR_TYPEMISMATCH);
         out->num = (out->num != 0.0 && rhs.num != 0.0) ? 1.0 : 0.0;
     }
 }
 
+/* The machine evaluated on its 6502 stack, which is a page long; nest deeply
+ * enough and it ran out. So does a DEF FN that calls itself. */
+#define MAX_DEPTH 20
+static int eval_depth;
+
 static void eval(value *out)
 {
+    if (++eval_depth > MAX_DEPTH)
+        raise_err(ERR_OUTOFMEM);
     and_expr(out);
     while (eat(T_OR)) {
         value rhs;
@@ -546,24 +610,43 @@ static void eval(value *out)
             raise_err(ERR_TYPEMISMATCH);
         out->num = (out->num != 0.0 || rhs.num != 0.0) ? 1.0 : 0.0;
     }
+    eval_depth--;
 }
 
 /* ------------------------------------------------------------- builtins */
 
-static unsigned long rnd_state = 1;
-static double rnd_last = 0.0;
-
 static void call_builtin(unsigned char t, value *out)
 {
     out->is_str = 0;
+    out->tmp = 1;                    /* whatever string comes back is new */
 
     switch (t) {
     case T_SGN: { double v = paren_num(); out->num = (v > 0) - (v < 0); return; }
     case T_INT: out->num = floor(paren_num()); return;
     case T_ABS: out->num = fabs(paren_num()); return;
-    case T_USR: (void)paren_num(); out->num = 0; return;
-    case T_FRE: (void)paren_num(); out->num = (double)a2_fre(); return;
-    case T_PDL: (void)paren_num(); out->num = 0; return;
+    case T_USR:
+        /* There is no 6502 to run the routine. Until a program has POKEd
+         * its address at $0A the ROM's own answer is an error; after that
+         * the best that can be done is 0. */
+        (void)paren_num();
+        if (!a2mem[0x0B] && !a2mem[0x0C])
+            raise_err(ERR_ILLEGALQTY);
+        out->num = 0;
+        return;
+    case T_FRE: (void)paren_num(); {
+        /* A signed 16-bit number, as every address was: a nearly empty
+         * machine has a negative amount of memory free. */
+        long n = a2_fre();
+        out->num = (double)(n > 32767L ? n - 65536L : n);
+        return;
+    }
+    case T_PDL: {
+        double v = paren_num();
+        if (v < 0 || v > 255) raise_err(ERR_ILLEGALQTY);
+        pace_engage();
+        out->num = 0;
+        return;
+    }
     case T_POS: (void)paren_num(); out->num = scr_col(); return;
 
     case T_SCRNPAREN: {              /* the "(" is part of the token */
@@ -571,7 +654,7 @@ static void call_builtin(unsigned char t, value *out)
         expect(',');
         y = need_num();
         expect(')');
-        if (x < 0 || x > 39 || y < 0 || y > 47)
+        if (x < 0 || x > 47 || y < 0 || y > 47)
             raise_err(ERR_ILLEGALQTY);
         out->num = gfx_scrn((int)x, (int)y);
         return;
@@ -580,36 +663,34 @@ static void call_builtin(unsigned char t, value *out)
     case T_SQR: {
         double v = paren_num();
         if (v < 0) raise_err(ERR_ILLEGALQTY);
-        out->num = num_round(sqrt(v));
+        out->num = ROM_MATH ? checked(fac_sqr(v)) : host_num(sqrt(v));
         return;
     }
     case T_LOG: {
         double v = paren_num();
         if (v <= 0) raise_err(ERR_ILLEGALQTY);
-        out->num = num_round(log(v));
+        out->num = ROM_MATH ? checked(fac_log(v)) : host_num(log(v));
         return;
     }
-    case T_EXP: out->num = num_round(exp(paren_num())); return;
-    case T_COS: out->num = num_round(cos(paren_num())); return;
-    case T_SIN: out->num = num_round(sin(paren_num())); return;
-    case T_TAN: out->num = num_round(tan(paren_num())); return;
-    case T_ATN: out->num = num_round(atan(paren_num())); return;
+    case T_EXP: { double v = paren_num(); out->num = ROM_MATH ? checked(fac_exp(v)) : host_num(exp(v)); return; }
+    case T_COS: { double v = paren_num(); out->num = ROM_MATH ? checked(fac_cos(v)) : host_num(cos(v)); return; }
+    case T_SIN: { double v = paren_num(); out->num = ROM_MATH ? checked(fac_sin(v)) : host_num(sin(v)); return; }
+    case T_TAN: { double v = paren_num(); out->num = ROM_MATH ? checked(fac_tan(v)) : host_num(tan(v)); return; }
+    case T_ATN: { double v = paren_num(); out->num = ROM_MATH ? checked(fac_atn(v)) : host_num(atan(v)); return; }
 
     case T_RND: {
         double v = paren_num();
-        if (v == 0.0) { out->num = rnd_last; return; }
-        if (v < 0.0) rnd_state = (unsigned long)(-v);
-        rnd_state = rnd_state * 1103515245UL + 12345UL;
-        rnd_last = (double)((rnd_state >> 16) & 0x7FFF) / 32768.0;
-        out->num = rnd_last;
+        /* The generator's state is five bytes at $C9, where programs
+         * POKEd it to get the same game twice. */
+        out->num = fac_rnd(v, &a2mem[ZP_RNDSEED]);
         return;
     }
 
     case T_PEEK: {
         double v = paren_num();
         a2addr addr;
-        if (v < -65535.0 || v > 65535.0) raise_err(ERR_ILLEGALQTY);
-        addr = (a2addr)((long)v & 0xFFFF);
+        if (v <= -65536.0 || v >= 65536.0) raise_err(ERR_ILLEGALQTY);
+        addr = (a2addr)((long)floor(v) & 0xFFFF);
         out->num = kbd_peek(addr);
         return;
     }
@@ -644,18 +725,7 @@ static void call_builtin(unsigned char t, value *out)
         expect(')');
         if (!s.is_str) raise_err(ERR_TYPEMISMATCH);
         str_read(&s.str, buf);
-        {
-            char *p = buf;
-            while (*p == ' ') p++;
-            if (*p == '-' || *p == '+') {
-                double m;
-                int n = mbf_parse(p + 1, &m);
-                v = n ? (*p == '-' ? -m : m) : 0;
-            } else {
-                if (!mbf_parse(p, &v))
-                    v = 0;
-            }
-        }
+        v = checked(fac_parse(buf, (int)s.str.len));
         out->num = v;
         return;
     }
@@ -688,8 +758,13 @@ static void call_builtin(unsigned char t, value *out)
         if (!s.is_str) raise_err(ERR_TYPEMISMATCH);
         expect(',');
         {
-            double d = need_num();
-            if (d < 0 || d > 255) raise_err(ERR_ILLEGALQTY);
+            double d;
+            pin(&s);
+            d = need_num();
+            unpin(&s);
+            /* The ROM takes no 0 here, not even in LEFT$(A$,0). Only
+             * MID$'s length can be nothing. */
+            if (d < 1 || d >= 256) raise_err(ERR_ILLEGALQTY);
             n = (int)d;
         }
         str_read(&s.str, buf);
@@ -705,9 +780,7 @@ static void call_builtin(unsigned char t, value *out)
             out->str = str_make(buf + s.str.len - n, n);
         } else {
             int len;
-            /* MID$(s, start) or MID$(s, start, len). start is 1-based and
-             * must be at least 1; the ROM rejects 0. */
-            if (n < 1) raise_err(ERR_ILLEGALQTY);
+            /* MID$(s, start) or MID$(s, start, len); start is 1-based. */
             start = n - 1;
             if (eat(',')) {
                 double d = need_num();
@@ -778,6 +851,7 @@ static void call_user_fn(value *out)
 /* --------------------------------------------------------- control stack */
 
 static int jumped;
+static int ended;                 /* END, or an exit with the same effect */
 
 /* THEN may be followed directly by a statement with no colon between, so a
  * true IF has to tell the statement loop that the next statement is allowed
@@ -871,24 +945,21 @@ static int next_data(char *buf, int *quoted)
             data_active = 1;
         }
 
-        while (t[data_offset] == ' ')
-            data_offset++;
-        if (t[data_offset] == ',') {
-            data_offset++;
-            while (t[data_offset] == ' ')
-                data_offset++;
-        }
-
-        if (!t[data_offset] || t[data_offset] == ':') {
+        /* data_active is 1 just after DATA and 2 after an item, when a
+         * comma means another one follows, even an empty one. */
+        if (data_active == 2 && t[data_offset] != ',') {
             data_active = 0;
             if (!t[data_offset]) {
                 data_line = a2_prog_next(data_line);
                 data_offset = 0;
-            } else {
-                data_offset++;
             }
             continue;
         }
+        if (data_active == 2)
+            data_offset++;
+        data_active = 2;
+        while (t[data_offset] == ' ')
+            data_offset++;
 
         *quoted = 0;
         if (t[data_offset] == '"') {
@@ -898,12 +969,11 @@ static int next_data(char *buf, int *quoted)
                 buf[n++] = (char)t[data_offset++];
             if (t[data_offset] == '"')
                 data_offset++;
+            while (t[data_offset] == ' ')
+                data_offset++;
         } else {
             while (t[data_offset] && t[data_offset] != ',' && t[data_offset] != ':')
                 buf[n++] = (char)t[data_offset++];
-            /* Unquoted items keep no trailing blanks. */
-            while (n > 0 && buf[n - 1] == ' ')
-                n--;
         }
         buf[n] = '\0';
         return 1;
@@ -913,7 +983,9 @@ static int next_data(char *buf, int *quoted)
 /* ------------------------------------------------------------ statements */
 
 static void exec_statement(void);
+static void input_prompt(int show);
 
+/* Run from ip to the end of the line or a jump. */
 static void exec_line(void)
 {
     for (;;) {
@@ -922,6 +994,13 @@ static void exec_line(void)
         if (!*ip)
             return;
         if_fallthrough = 0;
+        stmt_ip = ip;
+        eval_depth = 0;
+        if (tracing && cur_line) {
+            char buf[16];
+            sprintf(buf, "#%ld ", a2_prog_lineno(cur_line));
+            scr_puts(buf);
+        }
         /* Hold the machine's speed. A program's own timing loops are the only
          * clock Applesoft has, so this is what makes them mean anything. */
         pace_statement();
@@ -933,6 +1012,19 @@ static void exec_line(void)
         if (*ip && *ip != ':' && !if_fallthrough)
             raise_err(ERR_SYNTAX);
     }
+}
+
+/* A line number, or 0 when there is none: GOTO by itself goes to line 0,
+ * which usually is not there. */
+static long read_target(void)
+{
+    long n = 0;
+    while (isdigit((unsigned char)*ip)) {
+        n = n * 10 + (*ip++ - '0');
+        if (n > 63999L)
+            raise_err(ERR_SYNTAX);
+    }
+    return n;
 }
 
 static long read_lineno(void)
@@ -968,13 +1060,17 @@ static void do_print(void)
         if (eat(T_TABPAREN)) {
             double v = need_num();
             expect(')');
-            scr_tab((int)v - 1);
+            if (v < 0 || v > 255)
+                raise_err(ERR_ILLEGALQTY);
+            scr_tab(((int)v - 1) & 0xFF);
             suppress_nl = 1;
             continue;
         }
         if (eat(T_SPCPAREN)) {
             double v = need_num();
             expect(')');
+            if (v < 0 || v > 255)
+                raise_err(ERR_ILLEGALQTY);
             scr_spc((int)v);
             suppress_nl = 1;
             continue;
@@ -990,73 +1086,154 @@ static void do_print(void)
         scr_newline();
 }
 
+static int in_program(void) { return cur_line != 0; }
+
+/* A number typed at INPUT or found in DATA: all of it has to be one, spaces
+ * aside. An empty item is zero. Returns 0 if there is something else in it. */
+static int whole_number(const char *s, double *out)
+{
+    const char *p = s;
+    char t[256];
+    int n = 0, k = 0;
+    for (; *p; p++)
+        if (*p != ' ')
+            t[n++] = *p;
+    t[n] = '\0';
+    *out = 0;
+    if (!n)
+        return 1;
+    if (t[0] == '-' || t[0] == '+')
+        k = 1;
+    if (t[k]) {
+        int m = mbf_literal_len(t + k);
+        if (!m && t[k] == '.')
+            m = 1;
+        if (!m)
+            return 0;
+        if (t[k + m] == 'E' && !t[k + m + 1])
+            m++;
+        if (t[k + m])
+            return 0;
+    }
+    *out = checked(fac_parse(t, n));
+    return 1;
+}
+
+static void ask(void) { scr_putc('?'); }
+
+/* One line of answer. Returns 0 when there is no more input at all. */
+static int input_line(char *buf, int max)
+{
+    if (dos_reading()) {
+        if (!dos_read_line(buf, max))
+            raise_err(ERR_ENDOFDATA);
+        return 1;
+    }
+    if (!host_getline(buf, max)) {
+        quitting = 1;
+        running = 0;
+        return 0;
+    }
+    /* Put the answer on the screen if nothing else has. Typing at a
+     * keyboard echoes by itself; a file being piped in does not. */
+    if (!host_echoes()) {
+        scr_puts(buf);
+        scr_newline();
+    }
+    return 1;
+}
+
+/* The question, printed once however many times the statement is retried
+ * while it waits. ip is left just past it. */
+static void input_prompt(int show)
+{
+    if (*ip == '"') {
+        value v;
+        primary(&v);
+        if (show)
+            print_value(&v);
+        expect(';');
+    } else if (show) {
+        ask();
+    }
+}
+
 static void do_input(void)
 {
     char buf[256];
     char *p;
+    int more;
 
-    /* An optional prompt string comes first, followed by a semicolon. With
-     * a READ in effect the answer comes from the file and no prompt shows,
-     * as DOS arranged. */
-    if (*ip == '"') {
-        value v;
-        primary(&v);
-        if (!dos_reading())
-            print_value(&v);
-        if (!eat(';'))
-            (void)eat(',');
-    } else if (!dos_reading()) {
-        scr_putc('?');
-    }
-
-    if (dos_reading()) {
-        if (!dos_read_line(buf, (int)sizeof(buf)))
-            raise_err(ERR_ENDOFDATA);
-    } else {
-        if (!host_getline(buf, (int)sizeof(buf))) {
-            quitting = 1;
-            running = 0;
-            return;
-        }
-        /* Put the answer on the screen if nothing else has. Typing at a
-         * keyboard echoes by itself; a file being piped in does not. */
-        if (!host_echoes()) {
-            scr_puts(buf);
-            scr_newline();
-        }
-    }
+    if (!in_program())
+        raise_err(ERR_ILLEGALDIRECT);
+    /* With a READ in effect the answer comes from the file and no prompt
+     * shows, as DOS arranged. */
+    input_prompt(!dos_reading());
+    if (!input_line(buf, (int)sizeof(buf)))
+        return;
     p = buf;
+    more = 1;
 
     do {
         int type;
         a2addr slot = lvalue(&type);
         char item[256];
         int n = 0;
-        while (*p == ' ') p++;
-        while (*p && *p != ',')
-            item[n++] = *p++;
-        while (n > 0 && item[n - 1] == ' ')
-            n--;
-        item[n] = '\0';
-        if (*p == ',')
-            p++;
-        {
-            value v;
-            if (type == VT_STR) {
-                v.is_str = 1;
-                v.str = str_make(item, n);
-            } else {
-                double d = 0;
-                v.is_str = 0;
-                if (!mbf_parse(item, &d)) {
-                    if (item[0] == '-')
-                        mbf_parse(item + 1, &d), d = -d;
-                }
-                v.num = d;
+        value v;
+
+        /* Ran out of answers with variables still to fill: ask for more. */
+        while (!more) {
+            if (!dos_reading()) {
+                ask();
+                ask();
             }
-            store_value(slot, type, &v);
+            if (!input_line(buf, (int)sizeof(buf)))
+                return;
+            p = buf;
+            more = 1;
         }
+        while (*p == ' ') p++;
+        if (type == VT_STR && *p == '"') {
+            p++;
+            while (*p && *p != '"')
+                item[n++] = *p++;
+            if (*p == '"')
+                p++;
+            while (*p == ' ') p++;
+        } else {
+            while (*p && *p != ',' && *p != ':')
+                item[n++] = *p++;
+        }
+        item[n] = '\0';
+
+        v.tmp = 1;
+        v.is_str = (type == VT_STR);
+        if (v.is_str)
+            v.str = str_make(item, n);
+        else if ((!n && !*p && !dos_reading()) || !whole_number(item, &v.num))
+            goto reenter;
+        if (*p && *p != ',')
+            goto reenter;
+        store_value(slot, type, &v);
+        more = (*p == ',');
+        if (more)
+            p++;
     } while (eat(','));
+
+    if (more && !dos_reading()) {
+        scr_puts("?EXTRA IGNORED");
+        scr_newline();
+    }
+    return;
+
+reenter:
+    /* Not a number: start the whole statement again, or tell ONERR. */
+    if (a2_peek(ZP_ONERRFLAG) && onerr_line >= 0)
+        raise_err(ERR_REENTER);
+    scr_puts("?REENTER");
+    scr_newline();
+    ip = stmt_ip;
+    if_fallthrough = 1;
 }
 
 static void do_read(void)
@@ -1067,23 +1244,22 @@ static void do_read(void)
         char item[256];
         int quoted;
         value v;
+        a2addr at;
 
         if (!next_data(item, &quoted))
             raise_err(ERR_OUTOFDATA);
+        at = data_line;
 
-        if (type == VT_STR) {
-            v.is_str = 1;
+        v.tmp = 1;
+        v.is_str = (type == VT_STR);
+        if (v.is_str) {
             /* READ copies the item into string space; the reference build
-             * charges 5 bytes for READing HELLO, and so do we. */
+             * charges 5 bytes for READING HELLO, and so do we. */
             v.str = str_make(item, (int)strlen(item));
-        } else {
-            double d = 0;
-            v.is_str = 0;
-            if (item[0] == '-')
-                { mbf_parse(item + 1, &d); d = -d; }
-            else
-                mbf_parse(item, &d);
-            v.num = d;
+        } else if (quoted || !whole_number(item, &v.num)) {
+            /* The ROM blames the DATA, not the READ. */
+            cur_line = at;
+            raise_err(ERR_SYNTAX);
         }
         store_value(slot, type, &v);
     } while (eat(','));
@@ -1095,16 +1271,27 @@ static void do_for(void)
     a2addr slot;
     double start, limit, step = 1.0;
 
-    slot = lvalue(&type);
-    if (type == VT_STR)
-        raise_err(ERR_TYPEMISMATCH);
+    {
+        /* A plain real variable and nothing else: no A(1), no I%. */
+        char name[3];
+        if (!read_name(name, &type) || type == VT_INT || *ip == '(')
+            raise_err(ERR_SYNTAX);
+        if (type == VT_STR)
+            raise_err(ERR_TYPEMISMATCH);
+        slot = a2_var(name, type, 1);
+        if (!slot)
+            raise_err(ERR_OUTOFMEM);
+    }
     expect(T_EQ);
     start = need_num();
     store_num(slot, start);
     expect(T_TO);
     limit = need_num();
-    if (eat(T_STEP))
+    if (ROM_MATH) limit = checked(fac_round(limit));
+    if (eat(T_STEP)) {
         step = need_num();
+        if (ROM_MATH) step = checked(fac_round(step));
+    }
 
     /* The ROM's FOR looks back down the stack, through the FOR frames only,
      * for one on the same variable, and if it finds one that frame and
@@ -1165,11 +1352,20 @@ static void do_next(void)
 
         {
             frame *f = &cstack[i];
-            double v = load_num(f->var) + f->step;
+            double v = load_num(f->var);
+            int c;
+            v = ROM_MATH ? checked(fac_add(v, f->step)) : v + f->step;
             store_num(f->var, v);
-            if ((f->step >= 0) ? (v <= f->limit) : (v >= f->limit)) {
+            if (ROM_MATH) v = checked(fac_round(v));
+            /* Done when it has gone past the limit in the direction of
+             * STEP. With STEP 0 that is when it equals the limit, so such
+             * a loop runs until something else changes the variable. */
+            c = v < f->limit ? -1 : v > f->limit ? 1 : 0;
+            if (c != (f->step > 0) - (f->step < 0)) {
                 cur_line = f->line;
                 ip = (cur_line ? a2_prog_tokens(cur_line) : imm) + f->offset;
+                if (!cur_line)
+                    running = 0;
                 jumped = 1;
                 return;
             }
@@ -1215,6 +1411,8 @@ static void do_def(void)
     char name[3], param[3];
     int type, i, n = 0;
 
+    if (!in_program())
+        raise_err(ERR_ILLEGALDIRECT);
     expect(T_FN);
     if (!read_name(name, &type) || type != VT_REAL)
         raise_err(ERR_SYNTAX);
@@ -1234,6 +1432,8 @@ static void do_def(void)
     if (i == MAXFN)
         raise_err(ERR_OUTOFMEM);
 
+    if (!a2_var(param, VT_REAL, 1))
+        raise_err(ERR_OUTOFMEM);
     strcpy(fns[i].name, name);
     strcpy(fns[i].param, param);
     /* The body is copied, so DEF FN typed at the prompt keeps working after
@@ -1289,6 +1489,17 @@ static double kbd_peek(a2addr addr)
     return a2_peek(addr);
 }
 
+/* A key for GET. One a PEEK has seen and nothing has acknowledged is still
+ * in the latch, and is the one GET gets. */
+static int take_key(void)
+{
+    if (kbd_latch & 0x80) {
+        kbd_latch &= 0x7F;
+        return kbd_latch;
+    }
+    return host_getkey();
+}
+
 static void do_poke(void)
 {
     double a = need_num();
@@ -1296,9 +1507,9 @@ static void do_poke(void)
     expect(',');
     {
         double v = need_num();
-        if (v < -255 || v > 255)
+        if (v < 0 || v >= 256 || a <= -65536.0 || a >= 65536.0)
             raise_err(ERR_ILLEGALQTY);
-        addr = (long)a;
+        addr = (long)floor(a);
         if ((addr & 0xFFFF) == KBD_STROBE) {
             pace_engage();
             kbd_latch &= 0x7F;
@@ -1324,7 +1535,12 @@ static void do_poke(void)
 
 static void do_call(void)
 {
-    long addr = (long)need_num();
+    double v = need_num();
+    long addr;
+
+    if (v <= -65536.0 || v >= 65536.0)
+        raise_err(ERR_ILLEGALQTY);
+    addr = (long)floor(v);
 
     /* There is no 6502 here to run, so a CALL can only reach the routines
      * the ROM was known for and programs leaned on: the Monitor's screen
@@ -1371,6 +1587,15 @@ static int coord(int max)
     return (int)v;
 }
 
+/* A byte, or ILLEGAL QUANTITY. */
+static int byte_arg(void)
+{
+    double v = need_num();
+    if (v < 0 || v >= 256)
+        raise_err(ERR_ILLEGALQTY);
+    return (int)v;
+}
+
 static void exec_statement(void)
 {
     unsigned char t = *ip;
@@ -1402,7 +1627,16 @@ static void exec_statement(void)
     case T_REM:     skip_to_eol(); return;
     case T_DATA:    skip_to_eos(); return;
 
-    case T_END:     running = 0; jumped = 1; return;
+    case T_END:
+        /* CONT carries on past an END as it does past a STOP. */
+        if (cur_line) {
+            stopped_line = a2_prog_lineno(cur_line);
+            stopped_offset = cur_offset(a2_prog_tokens(cur_line));
+        }
+        running = 0;
+        ended = 1;
+        jumped = 1;
+        return;
     case T_STOP: {
         char buf[32];
         scr_newline();
@@ -1412,14 +1646,15 @@ static void exec_statement(void)
         stopped_line = cur_line ? a2_prog_lineno(cur_line) : 0;
         stopped_offset = cur_offset(cur_line ? a2_prog_tokens(cur_line) : imm);
         running = 0;
+        ended = 1;
         jumped = 1;
         return;
     }
 
-    case T_GOTO:    goto_line(read_lineno()); return;
+    case T_GOTO:    goto_line(read_target()); return;
 
     case T_GOSUB: {
-        long target = read_lineno();
+        long target = read_target();
         push_frame(FRAME_GOSUB, SZ_GOSUB);
         cstack[ncstack - 1].line = cur_line;
         cstack[ncstack - 1].offset =
@@ -1441,8 +1676,7 @@ static void exec_statement(void)
         ip = (cur_line ? a2_prog_tokens(cur_line) : imm) + cstack[i].offset;
         pop_frame();
         jumped = 1;
-        if (cur_line)
-            running = 1;
+        running = cur_line != 0;
         return;
     }
 
@@ -1461,12 +1695,13 @@ static void exec_statement(void)
     case T_IF: {
         value c;
         eval(&c);
+        /* A string is true if there is anything in it. */
         if (c.is_str)
-            raise_err(ERR_TYPEMISMATCH);
-        /* THEN is optional before GOTO, and a bare line number after THEN
-         * means GOTO that line. */
-        if (!eat(T_THEN))
-            (void)0;
+            c.num = c.str.len;
+        /* THEN is optional before GOTO and nowhere else, and a bare line
+         * number after THEN means GOTO that line. */
+        if (!eat(T_THEN) && *ip != T_GOTO)
+            raise_err(ERR_SYNTAX);
         if (c.num == 0.0) {
             /* A false IF abandons the whole rest of the line, not just the
              * next statement. */
@@ -1475,11 +1710,11 @@ static void exec_statement(void)
             return;
         }
         if (isdigit((unsigned char)*ip)) {
-            goto_line(read_lineno());
+            goto_line(read_target());
             return;
         }
         if (eat(T_GOTO)) {
-            goto_line(read_lineno());
+            goto_line(read_target());
             return;
         }
         if_fallthrough = 1;
@@ -1491,18 +1726,22 @@ static void exec_statement(void)
         int n = (int)sel;
         int gosub = 0;
         long target = 0;
-        int i = 1;
+        int i = 1, hit = 0;
+        if (sel < 0 || sel >= 256)
+            raise_err(ERR_ILLEGALQTY);
         if (eat(T_GOSUB)) gosub = 1;
         else expect(T_GOTO);
         for (;;) {
-            long l = read_lineno();
-            if (i == n)
+            long l = read_target();
+            if (i == n) {
                 target = l;
+                hit = 1;
+            }
             i++;
             if (!eat(','))
                 break;
         }
-        if (n < 1 || !target)
+        if (!hit)
             return;                  /* out of range simply falls through */
         if (gosub) {
             push_frame(FRAME_GOSUB, SZ_GOSUB);
@@ -1523,7 +1762,9 @@ static void exec_statement(void)
     case T_RESUME:
         if (!last_error_line)
             raise_err(ERR_SYNTAX);
+        /* Back to the statement that failed, not the start of its line. */
         goto_line(last_error_line);
+        ip += last_error_offset;
         return;
 
     case T_RUN: {
@@ -1565,7 +1806,7 @@ static void exec_statement(void)
 
     case T_CONT:
         if (!stopped_line)
-            raise_err(ERR_SYNTAX);
+            raise_err(ERR_CANTCONT);
         cur_line = a2_prog_find(stopped_line);
         if (!cur_line)
             raise_err(ERR_UNDEFSTMT);
@@ -1575,6 +1816,7 @@ static void exec_statement(void)
         return;
 
     case T_NEW:
+        stopped_line = 0;
         a2_new();
         ncstack = cstack_bytes = leaked = 0;
         memset(fns, 0, sizeof(fns));
@@ -1592,15 +1834,21 @@ static void exec_statement(void)
     case T_DIM: {
         do {
             char name[3];
-            int type, idx[4], nd = 0, err;
+            int type, idx[A2_MAXDIMS], nd = 0, err;
             if (!read_name(name, &type))
                 raise_err(ERR_SYNTAX);
+            if (*ip != '(') {
+                /* DIM X just makes X. */
+                if (!a2_var(name, type, 1))
+                    raise_err(ERR_OUTOFMEM);
+                continue;
+            }
             expect('(');
             do {
                 double v = need_num();
                 if (v < 0 || v > 32767)
-                    raise_err(ERR_BADSUBSCRIPT);
-                if (nd >= 4)
+                    raise_err(ERR_ILLEGALQTY);
+                if (nd >= A2_MAXDIMS)
                     raise_err(ERR_BADSUBSCRIPT);
                 idx[nd++] = (int)v;
             } while (eat(','));
@@ -1621,12 +1869,15 @@ static void exec_statement(void)
         a2addr slot = lvalue(&type);
         int c;
         value v;
+        if (!in_program())
+            raise_err(ERR_ILLEGALDIRECT);
+        v.tmp = 1;
         if (dos_reading()) {
             c = dos_read_char();
             if (c < 0)
                 raise_err(ERR_ENDOFDATA);
         } else {
-            c = host_getkey();
+            c = take_key();
             if (c <= 0) { quitting = 1; running = 0; return; }
         }
         if (type == VT_STR) {
@@ -1635,14 +1886,33 @@ static void exec_statement(void)
             v.str = str_make(&ch, 1);
         } else {
             v.is_str = 0;
-            v.num = c;
+            /* A digit is its number; the characters that could start one
+             * are zero; anything else is an error, as it was. */
+            if (c >= '0' && c <= '9')
+                v.num = c - '0';
+            else if (c == '+' || c == '-' || c == '.' || c == 'E' || c == ' ' ||
+                     c == ',' || c == ':')
+                v.num = 0;
+            else
+                raise_err(ERR_SYNTAX);
         }
         store_value(slot, type, &v);
         return;
     }
 
-    case T_HTAB: scr_htab((int)need_num()); return;
-    case T_VTAB: scr_vtab((int)need_num()); return;
+    case T_HTAB: {
+        int n = byte_arg();
+        /* HTAB counts from 1, and its 0 is the far side of a byte. */
+        scr_htab(n ? n : 256);
+        return;
+    }
+    case T_VTAB: {
+        int n = byte_arg();
+        if (n < 1 || n > 24)
+            raise_err(ERR_ILLEGALQTY);
+        scr_vtab(n);
+        return;
+    }
     case T_HOME: scr_home(); return;
     case T_TEXT:
         /* The ROM's SETTXT: flip the switch, open the window back up to the
@@ -1657,21 +1927,23 @@ static void exec_statement(void)
     case T_INVERSE: scr_text_mode(SCR_INVERSE); return;
     case T_FLASH:   scr_text_mode(SCR_FLASH);   return;
 
-    /* Accepted and ignored: there is no speaker, no paddle, no printer. */
-    case T_TRACE:  case T_NOTRACE: case T_SHLOAD:
-        return;
+    case T_TRACE:   tracing = 1; return;
+    case T_NOTRACE: tracing = 0; return;
+    /* The cassette, which there is not one of. */
+    case T_SHLOAD:  return;
     /* SPEED=, ROT= and SCALE= carry the "=" inside the keyword itself, so
      * there is no separate T_EQ token to consume. ROT and SCALE live in zero
      * page, where DRAW reads them -- so POKE 232 and SCALE= are the same
      * thing, and a program that does the former still works. */
     case T_ROT:
-        a2mem[ZP_ROT] = (unsigned char)((long)need_num() & 0xFF);
+        a2mem[ZP_ROT] = (unsigned char)byte_arg();
         return;
     case T_SCALE:
-        a2mem[ZP_SCALE] = (unsigned char)((long)need_num() & 0xFF);
+        a2mem[ZP_SCALE] = (unsigned char)byte_arg();
         return;
     case T_SPEED:
-        (void)need_num();
+        /* Kept as the ROM kept it, a delay counted down from 256. */
+        a2mem[ZP_SPEED] = (unsigned char)(256 - byte_arg());
         return;
     case T_PRNUM: {
         /* PR#3 is the eighty-column card in slot 3, and PR#0 is the screen
@@ -1757,10 +2029,15 @@ static void exec_statement(void)
     case T_HGR:  gfx_hgr(); return;
     case T_HGR2: gfx_hgr2(); return;
     case T_COLOR:                    /* the "=" is part of the token */
-        gfx_color((int)need_num());
+        gfx_color(byte_arg());
         return;
     case T_HCOLOR:
-        gfx_hcolor((int)need_num());
+        {
+            int c = byte_arg();
+            if (c > 7)
+                raise_err(ERR_ILLEGALQTY);
+            gfx_hcolor(c);
+        }
         return;
     case T_PLOT: {
         int x = coord(39);
@@ -1813,12 +2090,9 @@ static void exec_statement(void)
             expect(',');
             y = coord(191);
         } else {
-            gfx_last(&x, &y);
+            x = y = -1;
         }
-        /* SCALE=0 means 256, not "no scale". */
         scale = a2mem[ZP_SCALE];
-        if (scale == 0)
-            scale = 256;
         if (!shape_draw(table, n, x, y, a2mem[ZP_ROT], scale, t == T_XDRAW))
             raise_err(ERR_ILLEGALQTY);
         return;
@@ -1861,6 +2135,7 @@ static void exec_statement(void)
     }
 
     case T_AMP:
+        /* A program's own machine code, which there is nothing to run. */
         skip_to_eos();
         return;
     }
@@ -1907,6 +2182,15 @@ static int handle_error(int code)
 {
     last_error = code;
     last_error_line = cur_line ? a2_prog_lineno(cur_line) : 0L;
+    last_error_offset = 0;
+    if (cur_line && stmt_ip) {
+        const unsigned char *t = a2_prog_tokens(cur_line);
+        if (stmt_ip >= t && stmt_ip < t + 512)
+            last_error_offset = (int)(stmt_ip - t);
+    }
+    fn_depth = 0;
+    eval_depth = 0;
+    a2_npins = 0;
     a2_poke(ZP_ERRNUM, (unsigned char)code);
     a2_setword(ZP_ERRLIN, (a2addr)last_error_line);
 
@@ -1974,13 +2258,14 @@ static void do_pending(void)
         onerr_line = 0;
         a2_poke(ZP_ONERRFLAG, 0);
         data_restore();
-        if (!start) { running = 0; jumped = 1; return; }
+        if (!start) { running = 0; ended = jumped = 1; return; }
         cur_line = start;
         ip = a2_prog_tokens(start);
         running = 1;
     } else {
         /* LOAD under a running program stops it, as it did. */
         running = 0;
+        ended = 1;
     }
     jumped = 1;
 }
@@ -2053,6 +2338,7 @@ void it_line(const char *src)
             scr_newline();
             return;
         }
+        stopped_line = 0;              /* nothing to CONT to any more */
         if (!a2_prog_insert(n, toks, len)) {
             scr_newline();
             scr_puts("?OUT OF MEMORY");
@@ -2074,6 +2360,7 @@ void it_line(const char *src)
     cur_line = 0;
     ip = imm;
     jumped = 0;
+    ended = 0;
     running = 0;
 
     for (;;) {
@@ -2086,7 +2373,7 @@ void it_line(const char *src)
              * no program line for the loop below to advance to, so it has to
              * be followed here. Without this, a loop typed at the prompt runs
              * exactly once, which is not what the machine did. */
-            while (jumped && !running && !quitting && cur_line == 0) {
+            while (jumped && !ended && !running && !quitting && cur_line == 0) {
                 jumped = 0;
                 if (host_break()) {
                     scr_newline();

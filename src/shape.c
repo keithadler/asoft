@@ -1,97 +1,67 @@
 #include "shape.h"
 #include "gfx.h"
 
-/* Directions, in the order the hardware numbered them. */
-#define DIR_UP    0
-#define DIR_RIGHT 1
-#define DIR_DOWN  2
-#define DIR_LEFT  3
+/* ROT= turns a shape by an angle, 64 to the circle, and the way it does so
+ * is why shapes at odd angles look the way they do. A dot can only move
+ * along or down, so each vector is walked as two: one the way it points and
+ * one a quarter turn on from that, each taking a step whenever its running
+ * total carries. The totals grow by the cosine and the sine of the angle
+ * past the last quadrant. At ROT=0 the first carries every time and the
+ * second never, and the shape comes out exact. */
+static const unsigned char cosine[17] = {
+    255, 254, 250, 244, 236, 225, 212, 197, 180,
+    161, 141, 120, 97, 73, 49, 24, 255
+};
 
-static void step(int dir, int *x, int *y)
+static void move(int v, int turn, int xor_mode)
 {
-    switch (dir) {
-    case DIR_UP:    (*y)--; break;
-    case DIR_RIGHT: (*x)++; break;
-    case DIR_DOWN:  (*y)++; break;
-    default:        (*x)--; break;
-    }
+    if (v & 4)
+        gfx_hshape_dot(xor_mode);
+    gfx_hmove((v + turn) & 3);
 }
 
-static void bump_collision(void)
+void shape_draw_at(a2addr p, int rot, int scale, int xor_mode)
 {
-    a2mem[ZP_COLLISION] = (unsigned char)(a2mem[ZP_COLLISION] + 1);
-}
+    int turn = (rot >> 4) & 15;
+    int along = cosine[rot & 15] + 1;
+    int across = (cosine[16 - (rot & 15)] + 1) & 0xFF;
+    long bytes = 0;
 
-/* One vector: plot where we are if asked, then move. Scale repeats the whole
- * thing, so a shape at SCALE=4 is four times the size rather than a dotted
- * version of itself. */
-static void vector(int plot, int dir, int *x, int *y, int scale, int xor_mode)
-{
-    int i;
-    for (i = 0; i < scale; i++) {
-        /* A shape walked off the edge keeps walking -- the pen position still
-         * matters when it comes back -- but nothing is drawn while it is out
-         * there. HPLOT rejects bad coordinates outright; DRAW cannot, because
-         * only the starting point is the program's fault. */
-        if (plot && *x >= 0 && *x < 280 && *y >= 0 && *y < 192) {
-            if (gfx_hscrn(*x, *y))
-                bump_collision();
-            if (xor_mode)
-                gfx_hxor(*x, *y);
-            else
-                gfx_hplot(*x, *y);
-        }
-        step(dir, x, y);
-    }
+    if (scale <= 0)
+        scale = 256;
+    a2mem[ZP_COLLISION] = 0;
+
+    do {
+        /* Three moves to a byte: two that can plot, and what is left of the
+         * byte for a third that cannot. A byte is finished when nothing but
+         * zeros remains of it, so a move up without plotting cannot be the
+         * last thing in one. A zero byte ends the shape, unless it is the
+         * first. */
+        int v = a2mem[p & 0xFFFF];
+        do {
+            int a = 0x80, b = 0x80, i;
+            for (i = 0; i < scale; i++) {
+                a += along;
+                if (a > 0xFF) { a &= 0xFF; move(v, turn, xor_mode); }
+                b += across;
+                if (b > 0xFF) { b &= 0xFF; move(v, turn + 1, xor_mode); }
+            }
+            v >>= 3;
+        } while (v);
+        p++;
+        /* A table with no end would have drawn for ever. */
+    } while (a2mem[p & 0xFFFF] && ++bytes < 0x10000L);
 }
 
 int shape_draw(a2addr table, int n, int x, int y, int rot, int scale, int xor_mode)
 {
-    int count = a2mem[table];
-    int quadrant;
-    a2addr p;
+    a2addr at;
 
-    if (n < 1 || n > count)
+    if (n < 1 || n > a2mem[table])
         return 0;
-    if (scale < 1)
-        scale = 1;
-
-    /* ROT runs 0..63 for a full turn. The ROM only turns cleanly at the
-     * quadrants; in between it walks a distorted version of the shape that
-     * depends on the scale. This rounds to the nearest quadrant instead,
-     * which is right on the multiples of 16 that programs actually use and
-     * an approximation elsewhere. */
-    quadrant = ((rot & 63) + 8) / 16;
-    quadrant &= 3;
-
-    p = (a2addr)(table + a2mem[table + 2 + (n - 1) * 2] +
-                 ((a2addr)a2mem[table + 3 + (n - 1) * 2] << 8));
-
-    for (;;) {
-        unsigned char b = a2mem[p++];
-        int dir;
-
-        if (b == 0)
-            return 1;                       /* a zero byte ends the shape */
-
-        /* Section A: bit 2 plots, bits 0-1 steer. */
-        dir = (b & 3);
-        vector(b & 0x04, (dir + quadrant) & 3, &x, &y, scale, xor_mode);
-
-        /* If nothing is left above bit 2 the byte is finished. Without this
-         * the trailing zeros would be read as three moves upward. */
-        if ((b & 0xF8) == 0)
-            continue;
-
-        /* Section B: bit 5 plots, bits 3-4 steer. */
-        dir = (b >> 3) & 3;
-        vector(b & 0x20, (dir + quadrant) & 3, &x, &y, scale, xor_mode);
-
-        if ((b & 0xC0) == 0)
-            continue;
-
-        /* Section C only moves; there is no room left for a plot bit. */
-        dir = (b >> 6) & 3;
-        vector(0, (dir + quadrant) & 3, &x, &y, scale, xor_mode);
-    }
+    at = (table + (a2addr)n * 2) & 0xFFFF;
+    if (x >= 0)
+        gfx_hposn(x, y);
+    shape_draw_at((table + a2_word(at)) & 0xFFFF, rot, scale, xor_mode);
+    return 1;
 }
